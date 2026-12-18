@@ -233,9 +233,11 @@ export class PlaceholderViewZone implements IObservableViewZone {
 
 	private readonly _actualTop;
 	private readonly _actualHeight;
+	private readonly _isVisible;
 
 	public readonly actualTop: IObservable<number | undefined>;
 	public readonly actualHeight: IObservable<number | undefined>;
+	public readonly isVisible: IObservable<boolean>;
 
 	public readonly showInHiddenAreas;
 
@@ -250,12 +252,19 @@ export class PlaceholderViewZone implements IObservableViewZone {
 		this.domNode = document.createElement('div');
 		this._actualTop = observableValue<number | undefined>(this, undefined);
 		this._actualHeight = observableValue<number | undefined>(this, undefined);
+		this._isVisible = observableValue(this, false);
 		this.actualTop = this._actualTop;
 		this.actualHeight = this._actualHeight;
+		this.isVisible = this._isVisible;
 		this.showInHiddenAreas = true;
 		this.onChange = this._afterLineNumber;
 		this.onDomNodeTop = (top: number) => {
+			// Skip repeated offscreen positions without reading the DOM for every zone on scroll.
+			if (top < -this.heightInPx && (this._actualTop.get() ?? 0) < -this.heightInPx) {
+				return;
+			}
 			this._actualTop.set(top, undefined);
+			this._isVisible.set(this.domNode.hasAttribute('monaco-visible-view-zone'), undefined);
 		};
 		this.onComputedHeight = (height: number) => {
 			this._actualHeight.set(height, undefined);

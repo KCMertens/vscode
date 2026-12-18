@@ -4,7 +4,7 @@
  *--------------------------------------------------------------------------------------------*/
 
 import assert from 'assert';
-import { Dimension } from '../../../../base/browser/dom.js';
+import { Dimension, getWindow } from '../../../../base/browser/dom.js';
 import { toDisposable } from '../../../../base/common/lifecycle.js';
 import { mock } from '../../../../base/test/common/mock.js';
 import { ensureNoDisposablesAreLeakedInTestSuite } from '../../../../base/test/common/utils.js';
@@ -13,7 +13,7 @@ import { TestAccessibilityService } from '../../../../platform/accessibility/tes
 import { ServiceCollection } from '../../../../platform/instantiation/common/serviceCollection.js';
 import { emptyProgressRunner, IEditorProgressService } from '../../../../platform/progress/common/progress.js';
 import { IDiffProviderFactoryService } from '../../../browser/widget/diffEditor/diffProviderFactoryService.js';
-import { DiffEditorOptions } from '../../../browser/widget/diffEditor/diffEditorOptions.js';
+import { DiffEditorOptions, DiffEditorVariant } from '../../../browser/widget/diffEditor/diffEditorOptions.js';
 import { DiffEditorWidget } from '../../../browser/widget/diffEditor/diffEditorWidget.js';
 import { DiffEditorViewModel, UnchangedRegion } from '../../../browser/widget/diffEditor/diffEditorViewModel.js';
 import { EditorGutter } from '../../../browser/widget/diffEditor/utils/editorGutter.js';
@@ -29,8 +29,12 @@ suite('DiffEditorWidget2', () => {
 
 	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
 
-	for (const renderSideBySide of [true, false]) {
-		test(`compact disclosures expand and collapse with a persistent keyboard target (side by side: ${renderSideBySide})`, async () => {
+	suite('unchanged regions', () => {
+		async function withDiffEditor(
+			variant: DiffEditorVariant,
+			renderSideBySide: boolean,
+			run: (widget: DiffEditorWidget, model: DiffEditorViewModel) => void,
+		): Promise<void> {
 			const services = new ServiceCollection();
 			services.set(IAccessibilitySignalService, new class extends mock<IAccessibilitySignalService>() { }());
 			services.set(IEditorProgressService, new class extends mock<IEditorProgressService>() {
@@ -51,18 +55,27 @@ suite('DiffEditorWidget2', () => {
 				useInlineViewWhenSpaceIsLimited: false,
 				hideUnchangedRegions: { enabled: true, contextLineCount: 2, minimumLineCount: 4 },
 			}, {
-				variant: 'compact',
+				variant,
 				originalEditor: { contributions: [] },
 				modifiedEditor: { contributions: [] },
 			}));
 			const model = disposables.add(RefCounted.create(widget.createViewModel({ original, modified })));
-			widget.layout(new Dimension(800, 500));
+			widget.layout(new Dimension(800, 80));
 			widget.setDiffModel(model);
 			try {
 				await widget.waitForDiff();
 				assert.ok(model.object instanceof DiffEditorViewModel);
-				const region = model.object.unchangedRegions.get()[0];
-				const toggle = container.querySelector<HTMLElement>('.editor.modified .disclosure-toggle')!;
+				run(widget, model.object);
+			} finally {
+				widget.setDiffModel(null);
+			}
+		}
+
+		for (const renderSideBySide of [true, false]) {
+			test(`compact disclosures retain keyboard focus (side by side: ${renderSideBySide})`, () => withDiffEditor('compact', renderSideBySide, (widget, model) => {
+				const region = model.unchangedRegions.get()[0];
+				const toggles = widget.getModifiedEditor().getDomNode()!.querySelectorAll<HTMLElement>('.disclosure-toggle');
+				const toggle = toggles[0];
 				const initiallyHidden = region.getHiddenModifiedRange(undefined).length;
 				toggle.focus();
 				toggle.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
@@ -74,19 +87,71 @@ suite('DiffEditorWidget2', () => {
 				};
 				toggle.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
 				assert.deepStrictEqual({
+					controls: toggles.length,
 					expanded,
 					collapsedHiddenLines: region.getHiddenModifiedRange(undefined).length,
 					collapsedAriaExpanded: toggle.getAttribute('aria-expanded'),
 				}, {
+					controls: 2,
 					expanded: { hiddenLines: 0, ariaExpanded: 'true', retainsFocus: true, retainsControl: true },
 					collapsedHiddenLines: initiallyHidden,
 					collapsedAriaExpanded: 'false',
 				});
+			}));
+		}
+
+		test('only the visible unchanged region has an expand control', () => withDiffEditor('default', true, (widget, model) => {
+			const editor = widget.getModifiedEditor();
+			const controls = () => editor.getDomNode()!.querySelectorAll<HTMLElement>('.diff-hidden-lines .default-control');
+			editor.render(true);
+			const initial = controls();
+
+			editor.setScrollTop(1);
+			editor.render(true);
+			const retainedWhilePartiallyVisible = initial[0].isConnected;
+
+			editor.setScrollTop(editor.getScrollHeight());
+			editor.render(true);
+			const scrolled = controls();
+			const firstStillMounted = initial[0].isConnected;
+			scrolled[0].click();
+
+			assert.deepStrictEqual({
+				initialCount: initial.length,
+				retainedWhilePartiallyVisible,
+				scrolledCount: scrolled.length,
+				firstStillMounted,
+				expanded: model.unchangedRegions.get().map(r => r.getHiddenModifiedRange(undefined).isEmpty),
+			}, {
+				initialCount: 1,
+				retainedWhilePartiallyVisible: true,
+				scrolledCount: 1,
+				firstStillMounted: false,
+				expanded: [false, true],
+			});
+		}));
+
+		test('a dragged control stays mounted offscreen until mouseup', () => withDiffEditor('default', true, widget => {
+			const editor = widget.getModifiedEditor();
+			editor.render(true);
+			const node = editor.getDomNode()!;
+			const handle = node.querySelector<HTMLElement>('.diff-hidden-lines .top')!;
+			const state = () => ({ mounted: handle.isConnected, dragging: node.classList.contains('draggingUnchangedRegion') });
+			handle.dispatchEvent(new MouseEvent('mousedown'));
+			let duringDrag;
+			try {
+				editor.setScrollTop(editor.getScrollHeight());
+				editor.render(true);
+				duringDrag = state();
 			} finally {
-				widget.setDiffModel(null);
+				getWindow(node).dispatchEvent(new MouseEvent('mouseup'));
 			}
-		});
-	}
+			assert.deepStrictEqual({ duringDrag, afterDrag: state() }, {
+				duringDrag: { mounted: true, dragging: true },
+				afterDrag: { mounted: false, dragging: false },
+			});
+		}));
+	});
 
 	suite('width based layout', () => {
 		test('commits temporary inline when smoothly enlarging from automatic inline', () => {

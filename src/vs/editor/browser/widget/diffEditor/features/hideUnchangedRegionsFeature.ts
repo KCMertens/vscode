@@ -7,7 +7,7 @@ import { $, addDisposableListener, EventType, getWindow, h, reset } from '../../
 import { renderIcon, renderLabelWithIcons } from '../../../../../base/browser/ui/iconLabel/iconLabels.js';
 import { Codicon } from '../../../../../base/common/codicons.js';
 import { MarkdownString } from '../../../../../base/common/htmlContent.js';
-import { Disposable, IDisposable } from '../../../../../base/common/lifecycle.js';
+import { Disposable, IDisposable, toDisposable } from '../../../../../base/common/lifecycle.js';
 import { IObservable, IReader, autorun, derived, derivedDisposable, observableValue, transaction } from '../../../../../base/common/observable.js';
 import { ThemeIcon } from '../../../../../base/common/themables.js';
 import { isDefined } from '../../../../../base/common/types.js';
@@ -128,29 +128,29 @@ export class HideUnchangedRegionsFeature extends Disposable {
 						const d = derived(this, reader => /** @description hiddenOriginalRangeStart */ r.getHiddenOriginalRange(reader).startLineNumber - 1);
 						const origVz = new PlaceholderViewZone(d, 12);
 						origViewZones.push(origVz);
-						reader.store.add(new CompactCollapsedCodeOverlayWidget(
+						reader.store.add(createVisibleWidget(origVz, r, false, () => new CompactCollapsedCodeOverlayWidget(
 							this._editors.original,
 							origVz,
 							r,
 							!sideBySide,
-						));
+						)));
 					}
 					{
 						const d = derived(this, reader => /** @description hiddenModifiedRangeStart */ r.getHiddenModifiedRange(reader).startLineNumber - 1);
 						const modViewZone = new PlaceholderViewZone(d, 12);
 						modViewZones.push(modViewZone);
-						reader.store.add(new CompactCollapsedCodeOverlayWidget(
+						reader.store.add(createVisibleWidget(modViewZone, r, false, () => new CompactCollapsedCodeOverlayWidget(
 							this._editors.modified,
 							modViewZone,
 							r,
-						));
+						)));
 					}
 				} else {
 					{
 						const d = derived(this, reader => /** @description hiddenOriginalRangeStart */ r.getHiddenOriginalRange(reader).startLineNumber - 1);
 						const origVz = new PlaceholderViewZone(d, compactControl ? 40 : 24);
 						origViewZones.push(origVz);
-						reader.store.add(this._instantiationService.createInstance(CollapsedCodeOverlayWidget,
+						reader.store.add(createVisibleWidget(origVz, r, compactControl, () => this._instantiationService.createInstance(CollapsedCodeOverlayWidget,
 							this._editors.original,
 							origVz,
 							r,
@@ -161,13 +161,13 @@ export class HideUnchangedRegionsFeature extends Disposable {
 							this._options,
 							this._runWithOriginalEditorScrollAnchor,
 							compactControl,
-						));
+						)));
 					}
 					{
 						const d = derived(this, reader => /** @description hiddenModifiedRangeStart */ r.getHiddenModifiedRange(reader).startLineNumber - 1);
 						const modViewZone = new PlaceholderViewZone(d, compactControl ? 40 : 24);
 						modViewZones.push(modViewZone);
-						reader.store.add(this._instantiationService.createInstance(CollapsedCodeOverlayWidget,
+						reader.store.add(createVisibleWidget(modViewZone, r, compactControl, () => this._instantiationService.createInstance(CollapsedCodeOverlayWidget,
 							this._editors.modified,
 							modViewZone,
 							r,
@@ -178,7 +178,7 @@ export class HideUnchangedRegionsFeature extends Disposable {
 							this._options,
 							this._runWithModifiedEditorScrollAnchor,
 							compactControl,
-						));
+						)));
 					}
 				}
 			}
@@ -274,6 +274,25 @@ export class HideUnchangedRegionsFeature extends Disposable {
 			}
 		}));
 	}
+}
+
+function createVisibleWidget(
+	zone: PlaceholderViewZone,
+	region: UnchangedRegion,
+	compactControl: boolean,
+	create: () => IDisposable,
+): IDisposable {
+	// Keep keyboard-accessible disclosures mounted so tab navigation and focus are preserved.
+	if (compactControl) {
+		return create();
+	}
+
+	const shouldMount = derived(zone, reader => zone.isVisible.read(reader) || !!region.isDragged.read(reader));
+	return autorun(reader => {
+		if (shouldMount.read(reader)) {
+			reader.store.add(create());
+		}
+	});
 }
 
 class CompactCollapsedCodeOverlayWidget extends ViewZoneOverlayWidget {
@@ -387,24 +406,20 @@ class CollapsedCodeOverlayWidget extends ViewZoneOverlayWidget {
 				this._nodes.toggle.setAttribute('aria-label', actionLabel);
 				reset(this._nodes.lineNumberControl, ...renderLabelWithIcons(isFullyRevealed ? '$(fold)' : '$(unfold)'));
 			}
+			const canMoveTop = this._unchangedRegion.visibleLineCountTop.read(reader) > 0;
+			const canMoveBottom = this._unchangedRegion.visibleLineCountBottom.read(reader) > 0;
 			this._nodes.bottom.classList.toggle('canMoveTop', !isFullyRevealed);
-			this._nodes.bottom.classList.toggle('canMoveBottom', this._unchangedRegion.visibleLineCountBottom.read(reader) > 0);
-			this._nodes.top.classList.toggle('canMoveTop', this._unchangedRegion.visibleLineCountTop.read(reader) > 0);
+			this._nodes.bottom.classList.toggle('canMoveBottom', canMoveBottom);
+			this._nodes.top.classList.toggle('canMoveTop', canMoveTop);
 			this._nodes.top.classList.toggle('canMoveBottom', !isFullyRevealed);
 			const isDragged = this._unchangedRegion.isDragged.read(reader);
 			const domNode = this._editor.getDomNode();
-			if (domNode) {
-				domNode.classList.toggle('draggingUnchangedRegion', !!isDragged);
-				if (isDragged === 'top') {
-					domNode.classList.toggle('canMoveTop', this._unchangedRegion.visibleLineCountTop.read(reader) > 0);
-					domNode.classList.toggle('canMoveBottom', !isFullyRevealed);
-				} else if (isDragged === 'bottom') {
-					domNode.classList.toggle('canMoveTop', !isFullyRevealed);
-					domNode.classList.toggle('canMoveBottom', this._unchangedRegion.visibleLineCountBottom.read(reader) > 0);
-				} else {
-					domNode.classList.toggle('canMoveTop', false);
-					domNode.classList.toggle('canMoveBottom', false);
-				}
+			// Newly visible rows must not clear the cursor of an active drag.
+			if (domNode && isDragged) {
+				domNode.classList.add('draggingUnchangedRegion');
+				domNode.classList.toggle('canMoveTop', isDragged === 'top' ? canMoveTop : !isFullyRevealed);
+				domNode.classList.toggle('canMoveBottom', isDragged === 'bottom' ? canMoveBottom : !isFullyRevealed);
+				reader.store.add(toDisposable(() => domNode.classList.remove('draggingUnchangedRegion', 'canMoveTop', 'canMoveBottom')));
 			}
 		}));
 
