@@ -135,8 +135,7 @@ export class ViewModelLinesFromProjectedModel implements IViewModelLines {
 			this.hiddenAreasDecorationIds = this.model.deltaDecorations(this.hiddenAreasDecorationIds, []);
 		}
 
-		const linesContent = this.model.getLinesContent();
-		const lineCount = linesContent.length;
+		const lineCount = this.model.getLineCount();
 		const lineBreaksComputer = this.createLineBreaksComputer();
 
 		for (let i = 0; i < lineCount; i++) {

@@ -10,14 +10,14 @@ import { Range } from '../../../common/core/range.js';
 import { EndOfLineSequence, PositionAffinity } from '../../../common/model.js';
 import { ViewEventHandler } from '../../../common/viewEventHandler.js';
 import { ViewEvent } from '../../../common/viewEvents.js';
-import { testViewModel } from './testViewModel.js';
+import { testViewModel, testViewModelOfModel } from './testViewModel.js';
 import { DisposableStore } from '../../../../base/common/lifecycle.js';
 import { createTextModel } from '../../common/testTextModel.js';
 import { createCodeEditorServices, instantiateTestCodeEditor } from '../testCodeEditor.js';
 
 suite('ViewModel', () => {
 
-	ensureNoDisposablesAreLeakedInTestSuite();
+	const disposables = ensureNoDisposablesAreLeakedInTestSuite();
 
 	test('issue #21073: SplitLinesCollection: attempt to access a \'newer\' model', () => {
 		const text = [''];
@@ -114,6 +114,29 @@ suite('ViewModel', () => {
 		model.applyEdits([{ range: new Range(2, 6, 2, 6), text: '!' }]);
 
 		disposables.dispose();
+	});
+
+	test('a large diff can hide and reveal lines after the view model is created', () => {
+		const model = disposables.add(createTextModel('one\ntwo\nthree'));
+		model.isTooLargeForTokenization = () => true;
+
+		testViewModelOfModel(model, { inDiffEditor: true }, viewModel => {
+			const converter = viewModel.coordinatesConverter;
+			const snapshot = () => ({
+				lineCount: viewModel.getLineCount(),
+				firstLine: converter.convertViewPositionToModelPosition(new Position(1, 1)).lineNumber,
+				text: viewModel.getLineContent(1),
+			});
+
+			viewModel.setHiddenAreas([new Range(1, 1, 2, 1)]);
+			const collapsed = snapshot();
+			viewModel.setHiddenAreas([]);
+
+			assert.deepStrictEqual({ collapsed, expanded: snapshot() }, {
+				collapsed: { lineCount: 1, firstLine: 3, text: 'three' },
+				expanded: { lineCount: 3, firstLine: 1, text: 'one' },
+			});
+		});
 	});
 
 	test('issue #44805: No visible lines via API call', () => {

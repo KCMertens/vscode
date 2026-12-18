@@ -59,11 +59,12 @@ export class ViewModel extends Disposable implements IViewModel {
 	private readonly _updateConfigurationViewLineCount: RunOnceScheduler;
 	private _hasFocus: boolean;
 	private readonly _viewportStart: ViewportStart;
-	private readonly _lines: IViewModelLines;
+	private _lines: IViewModelLines;
+	private readonly _updateLargeFileMapping?: (hasHiddenAreas: boolean) => boolean;
 	public readonly coordinatesConverter: ICoordinatesConverter;
 	public readonly viewLayout: ViewLayout;
 	private readonly _cursor: CursorsController;
-	private readonly _decorations: ViewModelDecorations;
+	private _decorations: ViewModelDecorations;
 	public readonly glyphLanes: IGlyphMarginLanesModel;
 
 	constructor(
@@ -91,11 +92,7 @@ export class ViewModel extends Disposable implements IViewModel {
 		this._viewportStart = ViewportStart.create(this.model);
 		this.glyphLanes = new GlyphMarginLanesModel(0);
 
-		if (USE_IDENTITY_LINES_COLLECTION && this.model.isTooLargeForTokenization()) {
-
-			this._lines = new ViewModelLinesFromModelAsIs(this.model);
-
-		} else {
+		const createProjectedLines = (domFactory: ILineBreaksComputerFactory, monospaceFactory: ILineBreaksComputerFactory) => {
 			const options = this._configuration.options;
 			const fontInfo = options.get(EditorOption.fontInfo);
 			const wrappingStrategy = options.get(EditorOption.wrappingStrategy);
@@ -105,11 +102,11 @@ export class ViewModel extends Disposable implements IViewModel {
 			const wrapOnEscapedLineFeeds = options.get(EditorOption.wrapOnEscapedLineFeeds);
 			const useTwoCellFullwidthCharacters = options.get(EditorOption.effectiveFullwidthCharacterWidth) === 'twoCells';
 
-			this._lines = new ViewModelLinesFromProjectedModel(
+			return new ViewModelLinesFromProjectedModel(
 				this._editorId,
 				this.model,
-				domLineBreaksComputerFactory,
-				monospaceLineBreaksComputerFactory,
+				domFactory,
+				monospaceFactory,
 				fontInfo,
 				this.model.getOptions().tabSize,
 				wrappingStrategy,
@@ -119,9 +116,51 @@ export class ViewModel extends Disposable implements IViewModel {
 				wrapOnEscapedLineFeeds,
 				useTwoCellFullwidthCharacters
 			);
-		}
+		};
 
-		this.coordinatesConverter = this._lines.createCoordinatesConverter();
+		if (USE_IDENTITY_LINES_COLLECTION && this.model.isTooLargeForTokenization()) {
+			const identity = new ViewModelLinesFromModelAsIs(this.model);
+			this._lines = identity;
+			let converter = identity.createCoordinatesConverter();
+			if (configuration.options.get(EditorOption.inDiffEditor) && !model.isTooLargeForHeapOperation()) {
+				// The cursor and view zones keep this converter across changes to the line mapping.
+				this.coordinatesConverter = {
+					convertViewPositionToModelPosition: position => converter.convertViewPositionToModelPosition(position),
+					convertViewRangeToModelRange: range => converter.convertViewRangeToModelRange(range),
+					validateViewPosition: (view, model) => converter.validateViewPosition(view, model),
+					validateViewRange: (view, model) => converter.validateViewRange(view, model),
+					convertModelPositionToViewPosition: (position, affinity, allowZero, belowHiddenRanges) =>
+						converter.convertModelPositionToViewPosition(position, affinity, allowZero, belowHiddenRanges),
+					convertModelRangeToViewRange: (range, affinity) => converter.convertModelRangeToViewRange(range, affinity),
+					modelPositionIsVisible: position => converter.modelPositionIsVisible(position),
+					getModelLineViewLineCount: lineNumber => converter.getModelLineViewLineCount(lineNumber),
+					getViewLineNumberOfModelPosition: (lineNumber, column) => converter.getViewLineNumberOfModelPosition(lineNumber, column),
+				};
+
+				this._updateLargeFileMapping = hasHiddenAreas => {
+					const previous = this._lines;
+					const hasProjection = previous !== identity;
+					if (hasHiddenAreas === hasProjection) {
+						return false;
+					}
+
+					// Use the identity line break computer to keep wrapping and injected text disabled.
+					this._lines = hasHiddenAreas ? createProjectedLines(identity, identity) : identity;
+					converter = this._lines.createCoordinatesConverter();
+					this._decorations.dispose();
+					this._decorations = new ViewModelDecorations(this._editorId, this.model, this._configuration, this._lines, this.coordinatesConverter);
+					if (hasProjection) {
+						previous.dispose();
+					}
+					return true;
+				};
+			} else {
+				this.coordinatesConverter = converter;
+			}
+		} else {
+			this._lines = createProjectedLines(domLineBreaksComputerFactory, monospaceLineBreaksComputerFactory);
+			this.coordinatesConverter = this._lines.createCoordinatesConverter();
+		}
 
 		this._cursor = this._register(new CursorsController(model, this, this.coordinatesConverter, this.cursorConfig));
 
@@ -283,7 +322,7 @@ export class ViewModel extends Disposable implements IViewModel {
 		const wordBreak = options.get(EditorOption.wordBreak);
 		const useTwoCellFullwidthCharacters = options.get(EditorOption.effectiveFullwidthCharacterWidth) === 'twoCells';
 
-		if (this._lines.setWrappingSettings(fontInfo, wrappingStrategy, wrappingInfo.wrappingColumn, wrappingIndent, wordBreak, useTwoCellFullwidthCharacters)) {
+		if (!this._updateLargeFileMapping && this._lines.setWrappingSettings(fontInfo, wrappingStrategy, wrappingInfo.wrappingColumn, wrappingIndent, wordBreak, useTwoCellFullwidthCharacters)) {
 			eventsCollector.emitViewEvent(new viewEvents.ViewFlushedEvent());
 			eventsCollector.emitViewEvent(new viewEvents.ViewLineMappingChangedEvent());
 			eventsCollector.emitViewEvent(new viewEvents.ViewDecorationsChangedEvent(null));
@@ -540,7 +579,7 @@ export class ViewModel extends Disposable implements IViewModel {
 
 		this._register(this.model.onDidChangeOptions((e) => {
 			// A tab size change causes a line mapping changed event => all view parts will repaint OK, no further event needed here
-			if (this._lines.setTabSize(this.model.getOptions().tabSize)) {
+			if (!this._updateLargeFileMapping && this._lines.setTabSize(this.model.getOptions().tabSize)) {
 				try {
 					const eventsCollector = this._eventDispatcher.beginEmitViewEvents();
 					eventsCollector.emitViewEvent(new viewEvents.ViewFlushedEvent());
@@ -606,7 +645,8 @@ export class ViewModel extends Disposable implements IViewModel {
 		let lineMappingChanged = false;
 		try {
 			const eventsCollector = this._eventDispatcher.beginEmitViewEvents();
-			lineMappingChanged = this._lines.setHiddenAreas(mergedRanges);
+			const projectionChanged = this._updateLargeFileMapping?.(mergedRanges.length > 0) ?? false;
+			lineMappingChanged = this._lines.setHiddenAreas(mergedRanges) || projectionChanged;
 			if (lineMappingChanged) {
 				eventsCollector.emitViewEvent(new viewEvents.ViewFlushedEvent());
 				eventsCollector.emitViewEvent(new viewEvents.ViewLineMappingChangedEvent());
